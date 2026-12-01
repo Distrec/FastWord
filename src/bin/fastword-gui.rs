@@ -266,6 +266,7 @@ struct App {
     results: Vec<Option<Best>>,
     saved: bool,
     history: String,
+    weak: Vec<(char, u64, u64)>,
     rng: Rng,
     test: Test,
     content_h: f32,
@@ -425,6 +426,7 @@ impl App {
             results: load_results(lang),
             saved: false,
             history: String::new(),
+            weak: Vec::new(),
             rng,
             test,
             content_h: 0.0,
@@ -451,6 +453,7 @@ impl App {
     }
 
     fn go(&mut self, screen: Screen) {
+        if self.screen == Screen::Practice && self.test.endless { self.record(); }
         self.screen = screen;
         self.shown = Instant::now();
         if screen == Screen::Start {
@@ -598,6 +601,7 @@ impl App {
             Kind::Phrases(_) => (1, 0),
             Kind::Mixed(_) => (1, 1),
             Kind::Code(_, _) => (1, 2),
+            Kind::Focus(_) => (1, 4),
         }
     }
 
@@ -605,7 +609,7 @@ impl App {
         match self.tab {
             0 => PAIR_COUNT,
             1 if self.choosing_language => CodeLanguage::ALL.len() + 1,
-            1 => 4,
+            1 => 5,
             2 => SETTINGS_ROWS,
             _ => 0,
         }
@@ -633,8 +637,10 @@ impl App {
                 };
                 return;
             }
+            (1, 4) => Kind::Focus(self.train_endless),
             (1, 3) => {
-                self.history = state_path().and_then(|p| std::fs::read_to_string(p.with_file_name("history.tsv")).ok()).unwrap_or_default();
+                self.history = read_history();
+                self.weak = weak_keys(&self.history, self.lang);
                 self.go(Screen::History);
                 return;
             }
@@ -678,30 +684,27 @@ impl App {
         }
 
         let area = Rect::from_min_max(Pos2::new(full.left(), full.top() + 56.0), Pos2::new(full.right(), full.bottom() - FOOTER));
-        let box_w = (area.width() - 2.0 * MARGIN).min(780.0);
-        let box_h = 420.0_f32.min(area.height() - 24.0);
-        let shift = ((area.width() - box_w) * 0.5 - MARGIN).clamp(0.0, 80.0);
-        let frame = Rect::from_center_size(area.center() - Vec2::new(shift, 0.0), Vec2::new(box_w, box_h));
+        let menu_width = (area.width() - 2.0 * MARGIN).min(690.0);
+        let left_w = menu_width * 0.42;
+        let left = area.center().x - menu_width * 0.5;
+        let top = area.center().y - 134.0;
+        let list = Rect::from_min_max(
+            Pos2::new(left + left_w + 38.0, top),
+            Pos2::new(left + menu_width, area.bottom() - 16.0),
+        );
         let titles = ["Уроки", "Тренировки", "Настройки"];
         let numbers = ["01", "02", "03"];
-        let left_w = frame.width() * 0.39;
-        let left = frame.left();
-        let top = area.top() - 8.0;
-        let list = Rect::from_min_max(
-            Pos2::new(left + left_w + 28.0, area.center().y - 150.0),
-            frame.max,
-        );
         let rule = Stroke::new(1.0, P.line);
         p.hline(left..=left + left_w, top, rule);
         p.text(Pos2::new(left, top + 9.0), Align2::LEFT_TOP, titles[self.tab],
             FontId::proportional((left_w * 0.162).min(48.0)), P.text);
-        p.text(Pos2::new(left - 2.0, top + 62.0), Align2::LEFT_TOP, numbers[self.tab],
-            FontId::monospace(88.0), P.text);
+        p.text(Pos2::new(left - 2.0, top + 60.0), Align2::LEFT_TOP, numbers[self.tab],
+            FontId::monospace(112.0), P.text);
         let detail_x = left + left_w - 102.0;
-        let detail_y = top + 85.0;
+        let detail_y = top + 111.0;
         let detail = match self.tab {
             0 => ("RU / EN", "8 УРОКОВ", "ПАРЫ КЛАВИШ"),
-            1 => ("RU / EN", "4 РЕЖИМА", "ТЕКСТ / КОД"),
+            1 => ("RU / EN", "5 ПУНКТОВ", "ТЕКСТ / КОД"),
             _ => ("RU / EN", "6 ПУНКТОВ", "ШРИФТ / ВВОД"),
         };
         p.text(Pos2::new(detail_x, detail_y), Align2::LEFT_TOP, detail.0,
@@ -711,13 +714,13 @@ impl App {
             FontId::monospace(10.0), P.dim);
         p.text(Pos2::new(detail_x, detail_y + 44.0), Align2::LEFT_TOP, detail.2,
             FontId::monospace(9.0), P.sub);
-        let switch_y = top + 192.0;
+        let switch_y = top + 211.0;
         p.hline(left..=left + left_w, switch_y, rule);
         let mut new_tab = None;
         let switch_width = left_w / 3.0;
         for (i, title) in titles.iter().enumerate() {
             let cell = Rect::from_min_size(Pos2::new(left + i as f32 * switch_width, switch_y),
-                Vec2::new(switch_width, 35.0));
+                Vec2::new(switch_width, 31.0));
             let response = ui.interact(cell, ui.scope_id().with(("mode", i)), Sense::CLICK);
             let selected = i == self.tab;
             let ink = if selected || response.hovered() { P.text } else { P.sub };
@@ -728,9 +731,10 @@ impl App {
         let label = if self.choosing_language { "ЯЗЫКИ ПРОГРАММИРОВАНИЯ" } else {
             ["ПАРЫ КЛАВИШ", "РЕЖИМ ТРЕНИРОВКИ", "ПАРАМЕТРЫ"][self.tab]
         };
-        section(&p, list.left(), list.right(), list.top() + 12.0, label, P.sub, P.line);
+        section(&p, list.left(), list.right(), list.top() - 6.0, label, P.sub, P.line);
         let mut clicked = None;
-        let mut y = list.top() + 44.0;
+        let mut y = list.top() + 26.0;
+        let row_height = 28.0;
         let mut size_row: Option<Rect> = None;
         let rows: Vec<(String, String)> = if self.tab == 0 {
             self.lang
@@ -767,13 +771,14 @@ impl App {
                 ("Всё подряд".to_string(), mixed.to_string()),
                 ("Языки программирования".to_string(), String::new()),
                 ("Результаты".to_string(), "история занятий".to_string()),
+                ("Слабые клавиши".to_string(), "по вашим ошибкам".to_string()),
             ] }
         } else {
             p.text(Pos2::new(list.left(), y - 6.0), Align2::LEFT_TOP, "Шрифт и клавиатура", FontId::proportional(15.0), P.text);
-            y += 26.0;
+            y += 19.0;
             let current = self.fonts.iter().find(|(n, _)| *n == self.font_name).map_or(BUILTIN_FONT.to_string(), |(n, _)| n.clone());
-            size_row = Some(Rect::from_min_size(Pos2::new(list.left(), y), Vec2::new(list.width(), 36.0)));
-            let preview_y = y + 36.0 * SETTINGS_ROWS as f32 + 18.0;
+            size_row = Some(Rect::from_min_size(Pos2::new(list.left(), y), Vec2::new(list.width(), row_height)));
+            let preview_y = y + row_height * SETTINGS_ROWS as f32 + 12.0;
             p.text(Pos2::new(list.left(), preview_y), Align2::LEFT_TOP, "ПРИМЕР", FontId::monospace(10.5), P.dim);
             let sample = if self.lang == Lang::Ru { "Съешь же ещё этих мягких булок." } else { "The quick brown fox jumps." };
             p.text(Pos2::new(list.left(), preview_y + 20.0), Align2::LEFT_TOP, sample, self.text_font(), P.text);
@@ -789,14 +794,14 @@ impl App {
             ]
         };
         for (i, (title, extra)) in rows.iter().enumerate() {
-            let row = Rect::from_min_size(Pos2::new(list.left(), y), Vec2::new(list.width(), 36.0));
+            let row = Rect::from_min_size(Pos2::new(list.left(), y), Vec2::new(list.width(), row_height));
             let resp = ui.interact(row, ui.scope_id().with(("pick", self.tab, i)), Sense::CLICK);
             if resp.hovered() && resp.ctx.input(|i| i.pointer.delta() != Vec2::ZERO) {
                 self.pick = i;
             }
             let on = self.pick == i;
             if on {
-                p.rect_filled(Rect::from_min_size(row.min + Vec2::new(0.0, 10.0), Vec2::new(3.0, 16.0)), CornerRadius::ZERO, P.text);
+                p.rect_filled(Rect::from_min_size(row.min + Vec2::new(0.0, 6.0), Vec2::new(3.0, 16.0)), CornerRadius::ZERO, P.text);
             }
             let font = if self.tab == 0 { FontId::monospace(14.0) } else { FontId::proportional(14.0) };
             p.text(row.left_center() + Vec2::new(12.0, 0.0), Align2::LEFT_CENTER, format!("{:02}", i + 1), FontId::monospace(12.0), if on { P.text } else { P.faint });
@@ -810,7 +815,7 @@ impl App {
             if resp.clicked() {
                 clicked = Some(i);
             }
-            y += 36.0;
+            y += row_height;
         }
         if let Some(size_row) = size_row {
             if clicked == Some(0) {
@@ -833,7 +838,7 @@ impl App {
                 2 => "Enter — изменить · − / + — размер",
                 _ => "Enter — начать",
             };
-            p.text(Pos2::new(list.left(), frame.bottom()), Align2::LEFT_BOTTOM, hint, FontId::monospace(11.0), P.faint);
+            p.text(Pos2::new(list.left(), list.bottom()), Align2::LEFT_BOTTOM, hint, FontId::monospace(11.0), P.faint);
         }
 
         if let Some(i) = new_tab {
@@ -920,6 +925,7 @@ impl App {
     }
 
     fn new_test(&mut self) {
+        if self.screen == Screen::Practice && self.test.endless { self.record(); }
         self.test = Test::for_kind(self.lang, self.kind, &mut self.rng);
         self.saved = false;
     }
@@ -931,7 +937,7 @@ impl App {
     }
 
     fn record(&mut self) {
-        if self.saved || !self.test.done() {
+        if self.saved || !(self.test.done() || self.test.endless && self.test.started.is_some()) {
             return;
         }
         self.saved = true;
@@ -941,12 +947,14 @@ impl App {
             Kind::Lesson(i) => format!("Урок {}", i + 1),
             Kind::Phrases(_) => "Фразы".into(),
             Kind::Mixed(_) => "Всё подряд".into(),
+            Kind::Focus(_) => "Слабые клавиши".into(),
             Kind::Code(language, _) => language.name().into(),
         };
         if let Some(path) = state_path() {
             use std::io::Write;
             if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path.with_file_name("history.tsv")) {
-                let _ = writeln!(file, "{}\t{}\t{}\t{}\t{}", mode, self.lang.label(), best.cpm, best.acc, best.secs);
+                let counts = t.key_counts.iter().map(|(&key, (n, m))| format!("{},{n},{m}", key as u32)).collect::<Vec<_>>().join(" ");
+                let _ = writeln!(file, "{mode}\t{}\t{}\t{}\t{}\t{counts}", self.lang.label(), best.cpm, best.acc, best.secs);
             }
         }
         let Kind::Lesson(lesson) = self.kind else { return };
@@ -999,7 +1007,7 @@ impl App {
                         self.test.type_char_with_stop(c, self.lang, self.stop_on_error);
                         self.test.top_up(self.lang, &mut self.rng);
                     }
-                    self.record();
+                    if self.test.done() { self.record(); }
                 }
                 egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => match key {
                     Key::F1 => self.go(Screen::Start),
@@ -1273,7 +1281,7 @@ impl App {
         let shifted = spot.is_some_and(|s| s.shift.is_some());
         let (allowed, all_letters): (Vec<char>, bool) = match self.kind {
             Kind::Lesson(i) => (self.lang.pairs()[i].new.chars().collect(), false),
-            Kind::Phrases(_) | Kind::Mixed(_) | Kind::Code(_, _) => (Vec::new(), true),
+            Kind::Phrases(_) | Kind::Mixed(_) | Kind::Focus(_) | Kind::Code(_, _) => (Vec::new(), true),
         };
         let lesson_spots: Vec<KeySpot> = allowed.iter().filter_map(|&c| key_spot(self.lang, c)).collect();
         let rows = self.lang.rows();
@@ -1428,26 +1436,51 @@ impl eframe::App for App {
         self.textures(&ctx);
         if self.screen == Screen::History {
             egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(20.0).fill(P.bg)).show(ui, |ui| {
-                ui.heading("Результаты занятий");
-                if ui.button("Назад").clicked() || ctx.input(|i| i.key_pressed(Key::Backspace)) {
-                    self.go(Screen::Start);
-                    self.tab = 1;
-                    self.pick = 3;
-                }
-                if self.history.is_empty() {
-                    ui.label("Здесь появятся результаты завершённых занятий.");
-                } else {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        egui::Grid::new("history").striped(true).show(ui, |ui| {
-                            for title in ["Занятие", "Язык", "Зн/мин", "Точность, %", "Время, с"] { ui.strong(title); }
-                            ui.end_row();
-                            for row in self.history.lines().rev() {
-                                for cell in row.split('\t').take(5) { ui.label(cell); }
-                                ui.end_row();
-                            }
-                        });
+                let rect = ui.max_rect();
+                self.draw_grain(ui.painter(), rect, 255);
+                ui.visuals_mut().override_text_color = Some(P.text);
+                ui.style_mut().override_font_id = Some(FontId::monospace(14.0));
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Результаты").font(FontId::proportional(42.0)));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.selectable_label(false, "Esc  Назад").clicked() || ctx.input(|i| i.key_pressed(Key::Backspace)) {
+                            self.go(Screen::Start);
+                            self.tab = 1;
+                            self.pick = 3;
+                        }
                     });
-                }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.add_space(14.0);
+                    ui.label(format!("СЛАБЫЕ КЛАВИШИ   /   {}", self.lang.label()));
+                    if self.weak.is_empty() {
+                        ui.label("Пока нет записанных промахов в этой раскладке.");
+                    }
+                    for &(key, attempts, misses) in self.weak.iter().take(5) {
+                        let name = if key == ' ' { "Пробел".into() } else { key.to_string() };
+                        ui.label(format!("{name:6}   {:5.1}% ошибок     {misses} из {attempts}", 100.0 * misses as f64 / attempts as f64));
+                    }
+                    if ui.selectable_label(false, "→  Тренировать слабые клавиши").clicked() {
+                        self.tab = 1;
+                        self.pick = 4;
+                        self.launch();
+                    }
+                    ui.add_space(18.0);
+                    ui.separator();
+                    ui.label("ИСТОРИЯ ЗАНЯТИЙ");
+                    if self.history.is_empty() {
+                        ui.label("Здесь появится результат вашего первого занятия.");
+                    }
+                    egui::Grid::new("history").spacing([24.0, 6.0]).show(ui, |ui| {
+                        for title in ["Занятие", "Язык", "Зн/мин", "Точность, %", "Время, с"] { ui.weak(title); }
+                        ui.end_row();
+                        for row in self.history.lines().rev() {
+                            for cell in row.split('\t').take(5) { ui.label(cell); }
+                            ui.end_row();
+                        }
+                    });
+                });
             });
             return;
         }
@@ -1567,7 +1600,8 @@ mod tests {
         assert!(reopened.screen == Screen::History);
         assert_eq!(reopened.history.lines().count(), 1);
         let fields: Vec<_> = reopened.history.trim().split('\t').collect();
-        assert_eq!(fields.len(), 5);
+        assert_eq!(fields.len(), 6);
+        assert!(!fields[5].is_empty());
         assert_eq!(fields[0], "C#");
         assert_eq!(fields[3], "100");
     }

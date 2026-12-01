@@ -267,12 +267,13 @@ pub enum Kind {
     Lesson(usize),
     Phrases(bool),
     Mixed(bool),
+    Focus(bool),
     Code(CodeLanguage, bool),
 }
 
 impl Kind {
     pub fn endless(self) -> bool {
-        matches!(self, Kind::Phrases(true) | Kind::Mixed(true) | Kind::Code(_, true))
+        matches!(self, Kind::Phrases(true) | Kind::Mixed(true) | Kind::Focus(true) | Kind::Code(_, true))
     }
 }
 
@@ -289,6 +290,7 @@ pub fn load_gui_state() -> (Lang, Kind) {
     let kind = match tag {
         Some("phrases") => Kind::Phrases(endless),
         Some("code") => Kind::Code(CodeLanguage::ALL.into_iter().find(|l| Some(l.name()) == saved_language).unwrap_or(CodeLanguage::Rust), endless),
+        Some("focus") => Kind::Focus(endless),
         Some("mixed") => Kind::Mixed(endless),
         s => Kind::Lesson(s.and_then(|s| s.parse::<usize>().ok()).filter(|&n| n < PAIR_COUNT).unwrap_or(0)),
     };
@@ -300,6 +302,7 @@ pub fn save_gui_state(lang: Lang, kind: Kind) {
         Kind::Lesson(i) => i.to_string(),
         Kind::Phrases(e) => format!("phrases {}", if e { "inf" } else { "fin" }),
         Kind::Code(language, e) => format!("code {} {}", if e { "inf" } else { "fin" }, language.name()),
+        Kind::Focus(e) => format!("focus {}", if e { "inf" } else { "fin" }),
         Kind::Mixed(e) => format!("mixed {}", if e { "inf" } else { "fin" }),
     };
     write_file(state_file("gui"), format!("{} {kind}\n", lang_tag(lang)));
@@ -532,8 +535,52 @@ pub fn make_endless(lang: Lang, mix: Mix, rng: &mut Rng) -> Vec<char> {
     picked.join(" ").chars().collect()
 }
 
+pub fn weak_keys(history: &str, lang: Lang) -> Vec<(char, u64, u64)> {
+    let mut totals = std::collections::BTreeMap::new();
+    for line in history.lines() {
+        let mut fields = line.split('\t');
+        if fields.nth(1) != Some(lang.label()) { continue; }
+        for entry in fields.nth(3).unwrap_or_default().split_whitespace() {
+            let parts: Vec<_> = entry.split(',').collect();
+            let [code, attempts, misses] = parts.as_slice() else { continue };
+            let Some(key) = code.parse().ok().and_then(char::from_u32) else { continue };
+            let (Ok(n), Ok(m)) = (attempts.parse::<u32>(), misses.parse::<u32>()) else { continue };
+            if m > n || key.is_control() { continue; }
+            let counts = totals.entry(key).or_insert((0u64, 0u64));
+            counts.0 += u64::from(n);
+            counts.1 += u64::from(m);
+        }
+    }
+    let mut keys: Vec<_> = totals.into_iter().filter(|(_, (_, m))| *m > 0)
+        .map(|(key, (n, m))| (key, n, m)).collect();
+    keys.sort_by(|a,b| {
+        let score = |n: u64, m: u64| m as f64 / (n as f64 + 4.0);
+        score(b.1,b.2).total_cmp(&score(a.1,a.2)).then(b.2.cmp(&a.2))
+    });
+    keys
+}
+
+pub fn read_history() -> String {
+    state_file("history.tsv").and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default()
+}
+
+fn focus_text(lang: Lang, keys: &[char], rng: &mut Rng) -> Vec<char> {
+    if keys.is_empty() { return make_phrases(lang, rng); }
+    let words: Vec<_> = lang.words().split_whitespace().collect();
+    let mut parts = Vec::new();
+    for i in 0..18 {
+        let key = keys[i % keys.len()];
+        let matches: Vec<_> = words.iter().copied().filter(|word| word.contains(key)).collect();
+        let word = if matches.is_empty() { words[rng.below(words.len())] } else { matches[rng.below(matches.len())] };
+        parts.push(if key == ' ' || word.contains(key) { word.to_string() } else { format!("{word}{key}") });
+    }
+    parts.join(" ").chars().collect()
+}
+
 pub struct Test {
     pub target: Vec<char>,
+    pub key_counts: std::collections::BTreeMap<char, (u32, u32)>,
+    focus: Option<Vec<char>>,
     pub typed: Vec<char>,
     pub started: Option<Instant>,
     pub finished: Option<Instant>,
@@ -605,6 +652,13 @@ impl Test {
                 test.endless = endless;
                 test
             }
+            Kind::Focus(endless) => {
+                let keys: Vec<_> = weak_keys(&read_history(), lang).into_iter().take(5).map(|v| v.0).collect();
+                let mut test = Test::new(focus_text(lang, &keys, rng));
+                test.focus = Some(keys);
+                test.endless = endless;
+                test
+            }
             Kind::Mixed(endless) => {
                 let mut t = Test::new(make_endless(lang, Mix::All, rng));
                 t.endless = endless;
@@ -634,6 +688,7 @@ impl Test {
             self.target.push(' ');
             let more = match (self.code, self.mix) {
                 (Some(language), _) => language.sample(rng),
+                _ if self.focus.is_some() => focus_text(lang, self.focus.as_deref().unwrap_or_default(), rng),
                 _ if self.phrases => make_phrases(lang, rng),
                 _ if self.blend => make_blend(lang, rng),
                 (_, Some(mix)) => make_endless(lang, mix, rng),
@@ -651,6 +706,8 @@ impl Test {
         Test {
             target,
             typed: Vec::new(),
+            key_counts: Default::default(),
+            focus: None,
             started: None,
             finished: None,
             keystrokes: 0,
@@ -689,6 +746,10 @@ impl Test {
         self.last_key = Some(now);
         self.keystrokes += 1;
         let ok = c == self.target[self.typed.len()];
+        let expected = self.target[self.typed.len()];
+        let counts = self.key_counts.entry(expected.to_lowercase().next().unwrap_or(expected)).or_default();
+        counts.0 += 1;
+        counts.1 += u32::from(!ok);
         if !ok {
             self.mistakes += 1;
         }
@@ -780,6 +841,21 @@ mod tests {
 
     fn chars(s: &str) -> Vec<char> {
         s.chars().collect()
+    }
+
+    #[test]
+    fn focus_uses_expected_keys_and_layout_history() {
+        let mut test = Test::new(vec!['Ж', 'ж']);
+        test.type_char_with_stop('а', Lang::Ru, true);
+        test.type_char('Ж', Lang::Ru);
+        test.backspace();
+        test.type_char('Ж', Lang::Ru);
+        test.type_char('ж', Lang::Ru);
+        assert_eq!(test.key_counts[&'ж'], (4, 1));
+        let history = "Урок 1\tRU\t50\t90\t10\nКод\tEN\t40\t80\t10\t97,20,10\nУрок 2\tRU\t30\t50\t8\t1078,4,1 32,5,0";
+        assert_eq!(weak_keys(history, Lang::Ru), vec![('ж', 4, 1)]);
+        let text: String = focus_text(Lang::Ru, &['ж', '!'], &mut Rng(123)).into_iter().collect();
+        assert!(text.matches('ж').count() >= 9 && text.matches('!').count() >= 9);
     }
 
     #[test]
