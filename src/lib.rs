@@ -358,20 +358,25 @@ pub fn make_phrases(lang: Lang, rng: &mut Rng) -> Vec<char> {
     picked.join(" ").chars().collect()
 }
 
-fn read_results() -> Vec<(String, usize, Best)> {
-    let text = state_file("results").and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-    text.lines()
+fn read_results() -> std::io::Result<Vec<(String, usize, Best)>> {
+    let path = state_file("results").ok_or_else(|| std::io::Error::other("Не найдена папка FastWord"))?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    Ok(text.lines()
         .filter_map(|line| {
             let v: Vec<&str> = line.split_whitespace().collect();
             let n = |i: usize| v.get(i)?.parse::<u32>().ok();
             Some((v.first()?.to_string(), n(1)? as usize, Best { cpm: n(2)?, secs: n(3)?, acc: n(4)? }))
         })
-        .collect()
+        .collect())
 }
 
 pub fn load_results(lang: Lang) -> Vec<Option<Best>> {
     let mut out = vec![None; PAIR_COUNT];
-    for (tag, i, b) in read_results() {
+    for (tag, i, b) in read_results().unwrap_or_default() {
         if tag == lang_tag(lang) && i < PAIR_COUNT {
             out[i] = Some(b);
         }
@@ -380,16 +385,47 @@ pub fn load_results(lang: Lang) -> Vec<Option<Best>> {
 }
 
 pub fn save_result(lang: Lang, lesson: usize, best: Best) -> bool {
-    let mut all = read_results();
+    try_save_result(lang, lesson, best).unwrap_or(false)
+}
+
+pub fn try_save_result(lang: Lang, lesson: usize, best: Best) -> std::io::Result<bool> {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+
+    let path = writable_state_file("results")?;
+    let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(path.with_file_name("results.lock"))?;
+    lock.lock()?;
+
+    let mut all = read_results()?;
     let tag = lang_tag(lang);
     match all.iter_mut().find(|(t, i, _)| t == tag && *i == lesson) {
-        Some((_, _, b)) if b.cpm >= best.cpm => return false,
+        Some((_, _, b)) if b.cpm >= best.cpm => return Ok(false),
         Some((_, _, b)) => *b = best,
         None => all.push((tag.to_string(), lesson, best)),
     }
-    let text: String = all.iter().map(|(t, i, b)| format!("{t} {i} {} {} {}\n", b.cpm, b.secs, b.acc)).collect();
-    write_file(state_file("results"), text);
-    true
+    let temporary = path.with_file_name("results.tmp");
+    let result = (|| {
+        let mut file = fs::File::create(&temporary)?;
+        for (tag, lesson, best) in all {
+            writeln!(file, "{tag} {lesson} {} {} {}", best.cpm, best.secs, best.acc)?;
+        }
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, &path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result.map(|()| true)
+}
+
+fn writable_state_file(name: &str) -> std::io::Result<std::path::PathBuf> {
+    let path = state_file(name).ok_or_else(|| std::io::Error::other("Не найдена папка FastWord"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(path)
 }
 
 pub fn state_path() -> Option<std::path::PathBuf> {
@@ -585,7 +621,36 @@ pub fn weak_keys(history: &str, lang: Lang) -> Vec<(char, u64, u64)> {
 }
 
 pub fn read_history() -> String {
-    state_file("history.tsv").and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default()
+    try_read_history().unwrap_or_default()
+}
+
+pub fn try_read_history() -> std::io::Result<String> {
+    use std::io::Read;
+
+    let path = state_file("history.tsv").ok_or_else(|| std::io::Error::other("Не найдена папка FastWord"))?;
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(error),
+    };
+    file.lock_shared()?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+pub fn append_history(row: &str) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let path = writable_state_file("history.tsv")?;
+    let mut file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
+    file.lock()?;
+    let previous_len = file.seek(SeekFrom::End(0))?;
+    let result = file.write_all(row.as_bytes()).and_then(|()| file.sync_data());
+    if result.is_err() {
+        let _ = file.set_len(previous_len);
+    }
+    result
 }
 
 fn focus_text(lang: Lang, keys: &[char], rng: &mut Rng) -> Vec<char> {

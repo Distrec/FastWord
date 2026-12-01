@@ -8,6 +8,9 @@ use eframe::egui::{
 };
 use fastword::*;
 
+#[path = "fastword-gui/update.rs"]
+mod update;
+
 struct Palette {
     bg: Color32,
     surface: Color32,
@@ -266,6 +269,7 @@ struct App {
     choosing_language: bool,
     results: Vec<Option<Best>>,
     saved: bool,
+    save_error: bool,
     history: String,
     weak: Vec<(char, u64, u64)>,
     rng: Rng,
@@ -427,7 +431,8 @@ impl App {
             choosing_language: false,
             results: load_results(lang),
             saved: false,
-            history: String::new(),
+            save_error: false,
+            history: read_history(),
             weak: Vec::new(),
             rng,
             test,
@@ -642,7 +647,9 @@ impl App {
             }
             (1, 4) => Kind::Focus(self.train_endless),
             (1, 3) => {
-                self.history = read_history();
+                if let Ok(history) = try_read_history() {
+                    self.history = history;
+                }
                 self.weak = weak_keys(&self.history, self.lang);
                 self.go(Screen::History);
                 return;
@@ -945,7 +952,6 @@ impl App {
         if self.saved || !(self.test.done() || self.test.endless && self.test.started.is_some()) {
             return;
         }
-        self.saved = true;
         let t = &self.test;
         let best = Best { cpm: t.cpm().round() as u32, secs: t.elapsed().as_secs() as u32, acc: t.accuracy().round() as u32 };
         let mode = match self.kind {
@@ -956,16 +962,23 @@ impl App {
             Kind::Focus(_) => "Слабые клавиши".into(),
             Kind::Code(language, _) => language.name().into(),
         };
-        if let Some(path) = state_path() {
-            use std::io::Write;
-            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path.with_file_name("history.tsv")) {
-                let counts = t.key_counts.iter().map(|(&key, (n, m))| format!("{},{n},{m}", key as u32)).collect::<Vec<_>>().join(" ");
-                let _ = writeln!(file, "{mode}\t{}\t{}\t{}\t{}\t{counts}", self.lang.label(), best.cpm, best.acc, best.secs);
-            }
+        let counts = t.key_counts.iter()
+            .map(|(&key, (n, m))| format!("{},{n},{m}", key as u32))
+            .collect::<Vec<_>>().join(" ");
+        let row = format!("{mode}\t{}\t{}\t{}\t{}\t{counts}\n", self.lang.label(), best.cpm, best.acc, best.secs);
+        if append_history(&row).is_err() {
+            self.save_error = true;
+            return;
         }
-        let Kind::Lesson(lesson) = self.kind else { return };
-        if save_result(self.lang, lesson, best) {
-            self.results = load_results(self.lang);
+        self.saved = true;
+        self.save_error = false;
+        self.history.push_str(&row);
+        if let Kind::Lesson(lesson) = self.kind {
+            match try_save_result(self.lang, lesson, best) {
+                Ok(true) => self.results = load_results(self.lang),
+                Ok(false) => {}
+                Err(_) => self.save_error = true,
+            }
         }
     }
 
@@ -1200,7 +1213,9 @@ impl App {
 
     fn message(&self, ui: &mut egui::Ui) {
         let t = &self.test;
-        let (text, color) = if t.wrong_layout {
+        let (text, color) = if self.save_error {
+            ("Не удалось сохранить результат".to_string(), P.warn)
+        } else if t.wrong_layout {
             (self.lang.layout_hint().to_string(), P.warn)
         } else if t.done() {
             let tail = if !matches!(self.kind, Kind::Lesson(i) if i + 1 < PAIR_COUNT) {
@@ -1634,6 +1649,7 @@ mod tests {
         app.test.type_char(app.test.target[0], lang);
         app.go(Screen::Start);
         assert_eq!((app.tab, app.pick), (0, 2));
+        assert!(app.history.lines().last().unwrap().starts_with("Урок 3 ∞\tRU\t"));
         assert!(read_history().lines().last().unwrap().starts_with("Урок 3 ∞\tRU\t"));
         assert_eq!(load_results(lang)[2], None);
     }
@@ -1812,13 +1828,87 @@ impl LogoFlicker {
     }
 }
 
-enum Startup {
+enum StartupScreen {
     Welcome {
         dots: egui::TextureHandle,
         shown: Option<Instant>,
         flicker: LogoFlicker,
     },
     Ready(Box<App>),
+}
+
+enum UpdateNotice {
+    Hidden,
+    Available(update::Available),
+    Downloading(update::Available),
+    Failed(update::Available, String),
+}
+
+struct Startup {
+    screen: StartupScreen,
+    updates: update::Updates,
+    notice: UpdateNotice,
+}
+
+impl Startup {
+    fn update_event(&mut self, ctx: &egui::Context, event: update::Event) {
+        match event {
+            update::Event::Checked(Ok(Some(release))) => self.notice = UpdateNotice::Available(release),
+            update::Event::Downloaded(result) => {
+                if let UpdateNotice::Downloading(release) = &self.notice {
+                    self.notice = match result.and_then(|mut stage| stage.install()) {
+                        Ok(()) => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            UpdateNotice::Hidden
+                        }
+                        Err(error) => UpdateNotice::Failed(release.clone(), error.to_string()),
+                    };
+                }
+            }
+            update::Event::Checked(_) => {}
+        }
+    }
+
+    fn show_update(&mut self, ctx: &egui::Context) {
+        if matches!(self.notice, UpdateNotice::Hidden)
+            || matches!(&self.screen, StartupScreen::Ready(app) if matches!(app.screen, Screen::Practice | Screen::History)) {
+            return;
+        }
+
+        egui::Area::new(egui::Id::unique("fastword-update"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 12.0))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(P.bg)
+                    .stroke(Stroke::new(1.0, P.line))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let release = match &self.notice {
+                                UpdateNotice::Available(release) | UpdateNotice::Failed(release, _) => {
+                                    ui.label(format!("Доступен FastWord {}", release.version));
+                                    if let UpdateNotice::Failed(_, error) = &self.notice {
+                                        ui.label("Ошибка обновления").on_hover_text(error);
+                                    }
+                                    if release.can_install() && ui.button("Обновить").clicked() {
+                                        self.updates.download(ctx, release.clone());
+                                        self.notice = UpdateNotice::Downloading(release.clone());
+                                        ctx.request_repaint();
+                                        return;
+                                    }
+                                    release
+                                }
+                                UpdateNotice::Downloading(_) | UpdateNotice::Hidden => return,
+                            };
+                            ui.hyperlink_to("GitHub", release.page());
+                            if ui.button("Позже").clicked() {
+                                self.notice = UpdateNotice::Hidden;
+                            }
+                        });
+                    });
+            });
+    }
 }
 
 fn draw_welcome(ui: &mut egui::Ui, dots: &egui::TextureHandle, elapsed: f32, logo_color: Color32) -> bool {
@@ -1866,10 +1956,22 @@ fn draw_welcome(ui: &mut egui::Ui, dots: &egui::TextureHandle, elapsed: f32, log
 
 impl eframe::App for Startup {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if let Some(event) = self.updates.poll() {
+            self.update_event(ui.ctx(), event);
+        }
+        if let UpdateNotice::Downloading(release) = &self.notice {
+            egui::CentralPanel::default().frame(egui::Frame::NONE.fill(P.bg)).show(ui, |ui| {
+                ui.centered_and_justified(|ui| {
+                    ui.label(egui::RichText::new(format!("Обновление FastWord {}…", release.version))
+                        .font(FontId::monospace(18.0)).color(P.text));
+                });
+            });
+            return;
+        }
         if ui.input(|input| input.key_pressed(Key::Escape)) {
-            match self {
-                Self::Welcome { .. } => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
-                Self::Ready(app) => match app.screen {
+            match &mut self.screen {
+                StartupScreen::Welcome { .. } => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                StartupScreen::Ready(app) => match app.screen {
                     Screen::Cards => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
                     Screen::Start if app.choosing_language => {
                         app.choosing_language = false;
@@ -1886,11 +1988,12 @@ impl eframe::App for Startup {
             }
             return;
         }
-        match self {
-            Self::Welcome { dots, shown, flicker } => {
+        match &mut self.screen {
+            StartupScreen::Welcome { dots, shown, flicker } => {
                 let elapsed = shown.get_or_insert_with(Instant::now).elapsed().as_secs_f32();
                 if !draw_welcome(ui, dots, elapsed, flicker.color(elapsed)) {
                     ui.ctx().request_repaint_after(Duration::from_millis(33));
+                    self.show_update(ui.ctx());
                     return;
                 }
                 let (lang, kind) = load_gui_state();
@@ -1898,10 +2001,19 @@ impl eframe::App for Startup {
                 app.tab = 1;
                 app.open_cards();
                 app.apply_fonts(ui.ctx());
-                *self = Self::Ready(Box::new(app));
+                self.screen = StartupScreen::Ready(Box::new(app));
                 ui.ctx().request_repaint();
             }
-            Self::Ready(app) => app.ui(ui, frame),
+            StartupScreen::Ready(app) => app.ui(ui, frame),
+        }
+        self.show_update(ui.ctx());
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let StartupScreen::Ready(app) = &mut self.screen {
+            if app.screen == Screen::Practice {
+                app.record();
+            }
         }
     }
 }
@@ -1923,10 +2035,12 @@ fn main() -> eframe::Result {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             cc.egui_ctx.set_fonts(base_fonts());
             let dots = cc.egui_ctx.load_texture("dots", dots_image(), egui::TextureOptions::NEAREST);
-            Ok(Box::new(Startup::Welcome {
-                dots,
-                shown: None,
-                flicker: LogoFlicker::new(Rng::new()),
+            let mut updates = update::Updates::default();
+            updates.check(&cc.egui_ctx);
+            Ok(Box::new(Startup {
+                screen: StartupScreen::Welcome { dots, shown: None, flicker: LogoFlicker::new(Rng::new()) },
+                updates,
+                notice: UpdateNotice::Hidden,
             }))
         }),
     )
