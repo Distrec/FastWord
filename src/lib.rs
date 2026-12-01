@@ -265,6 +265,7 @@ fn lang_tag(lang: Lang) -> &'static str {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
     Lesson(usize),
+    EndlessLesson(usize),
     Phrases(bool),
     Mixed(bool),
     Focus(bool),
@@ -273,7 +274,7 @@ pub enum Kind {
 
 impl Kind {
     pub fn endless(self) -> bool {
-        matches!(self, Kind::Phrases(true) | Kind::Mixed(true) | Kind::Focus(true) | Kind::Code(_, true))
+        matches!(self, Kind::EndlessLesson(_) | Kind::Phrases(true) | Kind::Mixed(true) | Kind::Focus(true) | Kind::Code(_, true))
     }
 }
 
@@ -292,7 +293,11 @@ pub fn load_gui_state() -> (Lang, Kind) {
         Some("code") => Kind::Code(CodeLanguage::ALL.into_iter().find(|l| Some(l.name()) == saved_language).unwrap_or(CodeLanguage::Rust), endless),
         Some("focus") => Kind::Focus(endless),
         Some("mixed") => Kind::Mixed(endless),
-        s => Kind::Lesson(s.and_then(|s| s.parse::<usize>().ok()).filter(|&n| n < PAIR_COUNT).unwrap_or(0)),
+        s => match s.and_then(|s| s.parse::<usize>().ok()).filter(|&n| n < PAIR_COUNT) {
+            Some(i) if endless => Kind::EndlessLesson(i),
+            Some(i) => Kind::Lesson(i),
+            None => Kind::Lesson(0),
+        },
     };
     (lang, kind)
 }
@@ -300,6 +305,7 @@ pub fn load_gui_state() -> (Lang, Kind) {
 pub fn save_gui_state(lang: Lang, kind: Kind) {
     let kind = match kind {
         Kind::Lesson(i) => i.to_string(),
+        Kind::EndlessLesson(i) => format!("{i} inf"),
         Kind::Phrases(e) => format!("phrases {}", if e { "inf" } else { "fin" }),
         Kind::Code(language, e) => format!("code {} {}", if e { "inf" } else { "fin" }, language.name()),
         Kind::Focus(e) => format!("focus {}", if e { "inf" } else { "fin" }),
@@ -321,9 +327,11 @@ impl Lang {
 pub fn make_blend(lang: Lang, rng: &mut Rng) -> Vec<char> {
     let phrases = lang.phrases();
     let words: Vec<&str> = lang.words().split_whitespace().filter(|w| w.chars().count() >= MIN_WORD).collect();
-    let mut parts: Vec<String> = Vec::new();
-    let mut len = 0;
-    let mut words_next = rng.below(2) == 0;
+    let with_comma: Vec<_> = phrases.iter().copied().filter(|phrase| phrase.contains(',')).collect();
+    let first = with_comma[rng.below(with_comma.len())];
+    let mut parts = vec![first.to_string()];
+    let mut len = first.chars().count() + 1;
+    let mut words_next = true;
     while len < 160 {
         let part = if words_next {
             let n = 2 + rng.below(3);
@@ -513,6 +521,10 @@ pub fn make_letters(lang: Lang, new: &[char], allowed: Option<Vec<char>>, rng: &
 }
 
 pub fn make_endless(lang: Lang, mix: Mix, rng: &mut Rng) -> Vec<char> {
+    mixed_text(lang, mix, false, rng)
+}
+
+fn mixed_text(lang: Lang, mix: Mix, with_commas: bool, rng: &mut Rng) -> Vec<char> {
     let dict: Vec<&str> = lang.words().split_whitespace().collect();
     let letters: Vec<char> = lang.lessons().iter().flat_map(|l| l.new.chars()).collect();
     let mut picked: Vec<String> = Vec::with_capacity(WORDS_PER_TEST);
@@ -532,7 +544,19 @@ pub fn make_endless(lang: Lang, mix: Mix, rng: &mut Rng) -> Vec<char> {
             picked.push(w);
         }
     }
+    if with_commas {
+        let mut index = 3 + rng.below(4);
+        while index < picked.len() - 1 {
+            picked[index].push(',');
+            index += 4 + rng.below(4);
+        }
+    }
     picked.join(" ").chars().collect()
+}
+
+fn pair_text(lang: Lang, lesson: usize, rng: &mut Rng) -> Vec<char> {
+    let letters: Vec<char> = lang.pairs()[lesson].new.chars().collect();
+    make_letters(lang, &letters, Some(letters.clone()), rng)
 }
 
 pub fn weak_keys(history: &str, lang: Lang) -> Vec<(char, u64, u64)> {
@@ -581,6 +605,8 @@ pub struct Test {
     pub target: Vec<char>,
     pub key_counts: std::collections::BTreeMap<char, (u32, u32)>,
     focus: Option<Vec<char>>,
+    endless_lesson: Option<usize>,
+    mixed_with_commas: bool,
     pub typed: Vec<char>,
     pub started: Option<Instant>,
     pub finished: Option<Instant>,
@@ -635,6 +661,12 @@ impl Test {
     pub fn for_kind(lang: Lang, kind: Kind, rng: &mut Rng) -> Self {
         match kind {
             Kind::Lesson(i) => Test::for_pair(lang, i, rng),
+            Kind::EndlessLesson(i) => {
+                let mut test = Test::for_pair(lang, i, rng);
+                test.endless = true;
+                test.endless_lesson = Some(i);
+                test
+            }
             Kind::Phrases(false) => {
                 let mut t = Test::new(make_phrases(lang, rng));
                 t.phrases = true;
@@ -660,17 +692,16 @@ impl Test {
                 test
             }
             Kind::Mixed(endless) => {
-                let mut t = Test::new(make_endless(lang, Mix::All, rng));
+                let mut t = Test::new(mixed_text(lang, Mix::All, endless, rng));
                 t.endless = endless;
-                t.mix = Some(Mix::All);
+                t.mixed_with_commas = endless;
                 t
             }
         }
     }
 
     pub fn for_pair(lang: Lang, lesson: usize, rng: &mut Rng) -> Self {
-        let letters: Vec<char> = lang.pairs()[lesson].new.chars().collect();
-        Test::new(make_letters(lang, &letters, Some(letters.clone()), rng))
+        Test::new(pair_text(lang, lesson, rng))
     }
 
     pub fn for_mode_mix(lang: Lang, mode: usize, mix: Mix, rng: &mut Rng) -> Self {
@@ -691,8 +722,12 @@ impl Test {
                 _ if self.focus.is_some() => focus_text(lang, self.focus.as_deref().unwrap_or_default(), rng),
                 _ if self.phrases => make_phrases(lang, rng),
                 _ if self.blend => make_blend(lang, rng),
+                _ if self.mixed_with_commas => mixed_text(lang, Mix::All, true, rng),
                 (_, Some(mix)) => make_endless(lang, mix, rng),
-                (_, None) => make_text(lang, ENDLESS, rng),
+                (_, None) => match self.endless_lesson {
+                    Some(lesson) => pair_text(lang, lesson, rng),
+                    None => make_text(lang, ENDLESS, rng),
+                },
             };
             self.target.extend(more);
         }
@@ -708,6 +743,8 @@ impl Test {
             typed: Vec::new(),
             key_counts: Default::default(),
             focus: None,
+            endless_lesson: None,
+            mixed_with_commas: false,
             started: None,
             finished: None,
             keystrokes: 0,
@@ -1001,6 +1038,18 @@ mod tests {
                 let text = Test::for_pair(lang, lesson, &mut rng).target;
                 assert_eq!(text.iter().filter(|&&c| c == ' ').count(), WORDS_PER_TEST - 1);
                 assert!(text.iter().all(|c| *c == ' ' || allowed.contains(c)), "{lang:?} {lesson}");
+                let kind = Kind::EndlessLesson(lesson);
+                let mut test = Test::for_kind(lang, kind, &mut rng);
+                let start = test.target.len();
+                for _ in 0..start * 3 {
+                    let c = test.target[test.typed.len()];
+                    test.type_char_with_stop(c, lang, true);
+                    test.top_up(lang, &mut rng);
+                }
+                assert!(kind.endless() && !test.done());
+                assert!(test.target.len() > start * 3);
+                assert_eq!(test.mistakes, 0);
+                assert!(test.target.iter().all(|c| *c == ' ' || allowed.contains(c)));
                 for c in &allowed {
                     assert!(finger_of(lang, *c).is_some(), "{lang:?}: {c}");
                 }
@@ -1064,6 +1113,7 @@ mod tests {
             assert!(!t.endless && t.target.len() > 40);
             let t = Test::for_kind(lang, Kind::Mixed(false), &mut rng);
             assert!(!t.endless && t.target.iter().filter(|&&c| c == ' ').count() == WORDS_PER_TEST - 1);
+            assert!(!t.target.contains(&','));
             let t = Test::for_kind(lang, Kind::Phrases(true), &mut rng);
             assert!(t.endless && t.blend && t.target.len() >= 160);
             assert!(t.target.iter().all(|c| finger_of(lang, *c).is_some()));
@@ -1071,12 +1121,16 @@ mod tests {
                 let mut t = Test::for_kind(lang, kind, &mut rng);
                 assert!(t.endless);
                 let start = t.target.len();
+                assert!(t.target.contains(&','));
                 for _ in 0..start {
                     let c = t.target[t.typed.len()];
-                    t.type_char(c, lang);
+                    t.type_char_with_stop(c, lang, true);
                     t.top_up(lang, &mut rng);
                 }
                 assert!(!t.done() && t.target.len() > start, "{kind:?}");
+                assert!(t.target[start..].contains(&','));
+                assert!(t.target.windows(2).all(|pair| pair[0] != ',' || pair[1] == ' '));
+                assert_eq!(t.mistakes, 0);
                 if kind != Kind::Mixed(true) {
                     assert!(t.target.iter().all(|c| finger_of(lang, *c).is_some()));
                 }

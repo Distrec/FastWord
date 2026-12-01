@@ -262,6 +262,7 @@ struct App {
     lang: Lang,
     kind: Kind,
     train_endless: bool,
+    lesson_endless: bool,
     choosing_language: bool,
     results: Vec<Option<Best>>,
     saved: bool,
@@ -421,7 +422,8 @@ impl App {
         App {
             lang,
             kind,
-            train_endless: kind.endless(),
+            train_endless: kind.endless() && !matches!(kind, Kind::EndlessLesson(_)),
+            lesson_endless: matches!(kind, Kind::EndlessLesson(_)),
             choosing_language: false,
             results: load_results(lang),
             saved: false,
@@ -597,7 +599,7 @@ impl App {
 
     fn menu_selection(kind: Kind) -> (usize, usize) {
         match kind {
-            Kind::Lesson(i) => (0, i),
+            Kind::Lesson(i) | Kind::EndlessLesson(i) => (0, i),
             Kind::Phrases(_) => (1, 0),
             Kind::Mixed(_) => (1, 1),
             Kind::Code(_, _) => (1, 2),
@@ -617,6 +619,7 @@ impl App {
 
     fn launch(&mut self) {
         self.kind = match (self.tab, self.pick) {
+            (0, i) if self.lesson_endless => Kind::EndlessLesson(i.min(PAIR_COUNT - 1)),
             (0, i) => Kind::Lesson(i.min(PAIR_COUNT - 1)),
             (1, i) if self.choosing_language => {
                 self.choosing_language = false;
@@ -736,6 +739,22 @@ impl App {
         let mut y = list.top() + 26.0;
         let row_height = 28.0;
         let mut size_row: Option<Rect> = None;
+        if self.tab < 2 {
+            let endless = if self.tab == 0 { &mut self.lesson_endless } else { &mut self.train_endless };
+            let w = (list.width().min(360.0) - 8.0) / 2.0;
+            for (k, label) in ["КОНЕЧНЫЙ", "БЕСКОНЕЧНЫЙ ∞"].into_iter().enumerate() {
+                let r = Rect::from_min_size(Pos2::new(list.left() + k as f32 * (w + 8.0), y - 4.0), Vec2::new(w, 28.0));
+                let resp = ui.interact(r, ui.scope_id().with(("endless", k)), Sense::CLICK);
+                let on = *endless == (k == 1);
+                let color = if on || resp.hovered() { P.text } else { P.dim };
+                p.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0, if on { P.text } else { P.line }), StrokeKind::Inside);
+                p.text(r.center(), Align2::CENTER_CENTER, label, FontId::monospace(12.0), color);
+                if resp.clicked() {
+                    *endless = k == 1;
+                }
+            }
+            y += 40.0;
+        }
         let rows: Vec<(String, String)> = if self.tab == 0 {
             self.lang
                 .pairs()
@@ -750,19 +769,6 @@ impl App {
                 (false, Lang::Ru) => "фразы на русском",
                 (false, Lang::En) => "фразы на английском",
             };
-            let w = (list.width().min(360.0) - 8.0) / 2.0;
-            for (k, label) in ["КОНЕЧНЫЙ", "БЕСКОНЕЧНЫЙ ∞"].into_iter().enumerate() {
-                let r = Rect::from_min_size(Pos2::new(list.left() + k as f32 * (w + 8.0), y - 4.0), Vec2::new(w, 28.0));
-                let resp = ui.interact(r, ui.scope_id().with(("endless", k)), Sense::CLICK);
-                let on = self.train_endless == (k == 1);
-                let color = if on || resp.hovered() { P.text } else { P.dim };
-                p.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0, if on { P.text } else { P.line }), StrokeKind::Inside);
-                p.text(r.center(), Align2::CENTER_CENTER, label, FontId::monospace(12.0), color);
-                if resp.clicked() {
-                    self.train_endless = k == 1;
-                }
-            }
-            y += 40.0;
             if self.choosing_language {
                 CodeLanguage::ALL.iter().map(|l| (l.name().to_string(), String::new()))
                     .chain(std::iter::once(("Назад".to_string(), String::new()))).collect()
@@ -834,9 +840,8 @@ impl App {
         }
         if self.picks() > 0 {
             let hint = match self.tab {
-                1 => "Enter — начать · Пробел — конечный / ∞",
                 2 => "Enter — изменить · − / + — размер",
-                _ => "Enter — начать",
+                _ => "Enter — начать · Пробел — конечный / ∞",
             };
             p.text(Pos2::new(list.left(), list.bottom()), Align2::LEFT_BOTTOM, hint, FontId::monospace(11.0), P.faint);
         }
@@ -945,6 +950,7 @@ impl App {
         let best = Best { cpm: t.cpm().round() as u32, secs: t.elapsed().as_secs() as u32, acc: t.accuracy().round() as u32 };
         let mode = match self.kind {
             Kind::Lesson(i) => format!("Урок {}", i + 1),
+            Kind::EndlessLesson(i) => format!("Урок {} ∞", i + 1),
             Kind::Phrases(_) => "Фразы".into(),
             Kind::Mixed(_) => "Всё подряд".into(),
             Kind::Focus(_) => "Слабые клавиши".into(),
@@ -990,6 +996,7 @@ impl App {
                         Key::ArrowUp if self.picks() > 0 => self.pick = (self.pick + self.picks() - 1) % self.picks(),
                         Key::ArrowDown if self.picks() > 0 => self.pick = (self.pick + 1) % self.picks(),
                         Key::Enter => self.launch(),
+                        Key::Space if self.tab == 0 => self.lesson_endless = !self.lesson_endless,
                         Key::Space if self.tab == 1 => self.train_endless = !self.train_endless,
                         Key::Space if self.tab == 2 => self.setting(self.pick, 1),
                         Key::Minus if self.tab == 2 => self.setting(0, -1),
@@ -1280,7 +1287,7 @@ impl App {
         let spot = next.and_then(|c| key_spot(self.lang, c));
         let shifted = spot.is_some_and(|s| s.shift.is_some());
         let (allowed, all_letters): (Vec<char>, bool) = match self.kind {
-            Kind::Lesson(i) => (self.lang.pairs()[i].new.chars().collect(), false),
+            Kind::Lesson(i) | Kind::EndlessLesson(i) => (self.lang.pairs()[i].new.chars().collect(), false),
             Kind::Phrases(_) | Kind::Mixed(_) | Kind::Focus(_) | Kind::Code(_, _) => (Vec::new(), true),
         };
         let lesson_spots: Vec<KeySpot> = allowed.iter().filter_map(|&c| key_spot(self.lang, c)).collect();
@@ -1568,11 +1575,11 @@ mod tests {
     }
 
     #[test]
-    fn code_result_survives_reopening_history() {
+    fn practice_results_survive_reopening_history() {
         if std::env::var_os("FASTWORD_HISTORY_TEST_CHILD").is_none() {
             let dir = std::env::temp_dir().join(format!("fastword-history-{}", std::process::id()));
             let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "tests::code_result_survives_reopening_history"])
+                .args(["--exact", "tests::practice_results_survive_reopening_history"])
                 .env("FASTWORD_HISTORY_TEST_CHILD", "1")
                 .env("XDG_STATE_HOME", &dir)
                 .env("APPDATA", &dir)
@@ -1604,6 +1611,31 @@ mod tests {
         assert!(!fields[5].is_empty());
         assert_eq!(fields[0], "C#");
         assert_eq!(fields[3], "100");
+
+        save_gui_state(Lang::Ru, Kind::Lesson(2));
+        let (lang, kind) = load_gui_state();
+        assert_eq!((lang, kind), (Lang::Ru, Kind::Lesson(2)));
+        let mut app = App::new(lang, kind);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput {
+            events: [Key::Space, Key::Enter].into_iter().map(|key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }).collect(),
+            ..Default::default()
+        }, |_| app.handle_input(&ctx));
+        output.textures_delta.clear();
+        assert!(app.screen == Screen::Practice);
+        assert_eq!(app.kind, Kind::EndlessLesson(2));
+        assert_eq!(load_gui_state(), (Lang::Ru, Kind::EndlessLesson(2)));
+        app.test.type_char(app.test.target[0], lang);
+        app.go(Screen::Start);
+        assert_eq!((app.tab, app.pick), (0, 2));
+        assert!(read_history().lines().last().unwrap().starts_with("Урок 3 ∞\tRU\t"));
+        assert_eq!(load_results(lang)[2], None);
     }
 
 
